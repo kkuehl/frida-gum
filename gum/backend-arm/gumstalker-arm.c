@@ -3873,6 +3873,29 @@ _gum_stalker_route_entry (GumStalker * self,
   gum_spinlock_release (&store->code_lock);
 }
 
+void
+_gum_stalker_peek_entry (GumStalker * self,
+                         GumThreadId thread_id,
+                         gconstpointer address,
+                         gpointer * patch_point,
+                         guint32 * entry_word,
+                         guint32 * veneer_literal)
+{
+  GumCodeStore * store;
+  GumExecBlock * block;
+
+  store = gum_stalker_find_exec_ctx_by_thread_id (self, thread_id)->store;
+
+  gum_spinlock_acquire (&store->code_lock);
+
+  block = _gum_code_store_lookup_block (store, address);
+  *patch_point = _gum_exec_block_get_patch_point (block);
+  *entry_word = GUINT32_FROM_LE (*((guint32 *) *patch_point));
+  *veneer_literal = *((guint32 *) block->code_start - 1);
+
+  gum_spinlock_release (&store->code_lock);
+}
+
 guint
 _gum_stalker_count_code_ranges (GumStalker * self,
                                 GumThreadId thread_id)
