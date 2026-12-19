@@ -108,9 +108,6 @@ G_GNUC_INTERNAL void _gum_stalker_enumerate_exec_ctx_memory (
     gpointer user_data);
 G_GNUC_INTERNAL void _gum_stalker_route_entry (GumStalker * self,
     GumThreadId thread_id, gconstpointer address, gconstpointer target);
-G_GNUC_INTERNAL void _gum_stalker_peek_entry (GumStalker * self,
-    GumThreadId thread_id, gconstpointer address, gpointer * patch_point,
-    guint32 * entry_word, guint32 * veneer_literal);
 G_GNUC_INTERNAL guint _gum_stalker_count_code_ranges (GumStalker * self,
     GumThreadId thread_id);
 G_GNUC_INTERNAL void _gum_stalker_set_code_range_size (GumStalker * self,

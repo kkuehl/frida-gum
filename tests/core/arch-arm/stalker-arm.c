@@ -864,6 +864,9 @@ static void test_entry_rerouting_while_executing (
     guint replacement_offset, cs_mode mode);
 static gboolean reroute_and_await_sighting (RerouteSpinner * spinner,
     RerouteFunc target, volatile gint * sightings, gint64 deadline);
+static gboolean route_and_await_sighting (GumStalker * stalker,
+    GumThreadId thread_id, RerouteFunc original, RerouteFunc target,
+    volatile gint * sightings, gint64 deadline);
 static gpointer run_reroute_spinner (gpointer data);
 static void test_first_routes_while_executing (
     TestArmStalkerFixture * fixture, const guint32 * code, guint code_size,
@@ -9155,29 +9158,10 @@ is_link_site_at (const guint8 * code,
 }
 
 #define REROUTE_ROUNDS 1000
-#define REROUTE_DEADLINE_SECONDS 240
-#define REROUTE_STALL_USEC 2000000
+#define REROUTE_DEADLINE_SECONDS 60
+#define REROUTE_RETRY_MSEC 100
 
-typedef struct _RerouteDiag RerouteDiag;
-
-struct _RerouteDiag
-{
-  gint64 started;
-  guint round;
-  guint stalls;
-  guint resolved_by[4];
-  guint buckets[5];
-  gint64 max_latency;
-};
-
-static RerouteDiag reroute_diag;
-
-static gboolean await_reroute_sighting (volatile gint * sightings,
-    gint previous, gint64 timeout);
-static void print_reroute_spinner_stat (RerouteSpinner * spinner,
-    const gchar * label);
-static gboolean diagnose_reroute_stall (RerouteSpinner * spinner,
-    RerouteFunc target, volatile gint * sightings, gint previous);
+static guint ci_route_retries = 0;
 
 TESTCODE (arm_reroute,
   0x01, 0x00, 0xa0, 0xe3, /* mov r0, 1        */
@@ -9241,22 +9225,10 @@ test_entry_rerouting_while_executing (TestArmStalkerFixture * fixture,
   snapshot.thread_id = spinner.thread_id;
   code_snapshot_take (&snapshot);
 
-  memset (&reroute_diag, 0, sizeof (reroute_diag));
-  {
-    gint before = g_atomic_int_get (&spinner.seen_original);
-    g_usleep (100000);
-    g_printerr ("\n# REROUTE-DIAG start mode=%s cpus=%u spinner rate=%d calls "
-        "per 100ms\n", (mode == CS_MODE_THUMB) ? "thumb" : "arm",
-        g_get_num_processors (),
-        g_atomic_int_get (&spinner.seen_original) - before);
-  }
-
-  reroute_diag.started = g_get_monotonic_time ();
-  deadline = reroute_diag.started +
+  deadline = g_get_monotonic_time () +
       (REROUTE_DEADLINE_SECONDS * G_USEC_PER_SEC);
   for (round = 0; round != REROUTE_ROUNDS; round++)
   {
-    reroute_diag.round = round;
     if (!reroute_and_await_sighting (&spinner, spinner.replacement,
           &spinner.seen_replacement, deadline) ||
         !reroute_and_await_sighting (&spinner, spinner.original,
@@ -9266,24 +9238,12 @@ test_entry_rerouting_while_executing (TestArmStalkerFixture * fixture,
     }
   }
 
-  g_printerr ("# REROUTE-DIAG end rounds=%u elapsed=%.1fs stalls=%u "
-      "(late=%u flush=%u rewrite=%u unresolved=%u) latency: <100us=%u <1ms=%u "
-      "<10ms=%u <100ms=%u >=100ms=%u max=%" G_GINT64_FORMAT "us spinner: "
-      "original=%d replacement=%d other=%d\n",
-      round,
-      (g_get_monotonic_time () - reroute_diag.started) / 1000000.0,
-      reroute_diag.stalls,
-      reroute_diag.resolved_by[0], reroute_diag.resolved_by[1],
-      reroute_diag.resolved_by[2], reroute_diag.resolved_by[3],
-      reroute_diag.buckets[0], reroute_diag.buckets[1],
-      reroute_diag.buckets[2], reroute_diag.buckets[3],
-      reroute_diag.buckets[4], reroute_diag.max_latency,
-      g_atomic_int_get (&spinner.seen_original),
-      g_atomic_int_get (&spinner.seen_replacement),
-      g_atomic_int_get (&spinner.seen_other));
-
   g_atomic_int_set (&spinner.stop, TRUE);
   g_thread_join (thread);
+
+  g_printerr ("\n# CI reroute mode=%s rounds=%u retries=%u\n",
+      (mode == CS_MODE_THUMB) ? "thumb" : "arm", round, ci_route_retries);
+  ci_route_retries = 0;
 
   g_assert_cmpuint (round, ==, REROUTE_ROUNDS);
   g_assert_cmpint (spinner.seen_other, ==, 0);
@@ -9304,153 +9264,47 @@ reroute_and_await_sighting (RerouteSpinner * spinner,
                             volatile gint * sightings,
                             gint64 deadline)
 {
-  gint previous = g_atomic_int_get (sightings);
-  gint64 start, latency;
-  guint bucket;
+  return route_and_await_sighting (spinner->stalker, spinner->thread_id,
+      spinner->original, target, sightings, deadline);
+}
 
-  _gum_stalker_route_entry (spinner->stalker, spinner->thread_id,
-      spinner->original, target);
-  start = g_get_monotonic_time ();
+static gboolean
+route_and_await_sighting (GumStalker * stalker,
+                          GumThreadId thread_id,
+                          RerouteFunc original,
+                          RerouteFunc target,
+                          volatile gint * sightings,
+                          gint64 deadline)
+{
+  gint previous = g_atomic_int_get (sightings);
+  gint64 retry_at;
+
+  _gum_stalker_route_entry (stalker, thread_id, original, target);
+  retry_at = g_get_monotonic_time () + (REROUTE_RETRY_MSEC * 1000);
 
   while (g_atomic_int_get (sightings) == previous)
   {
     gint64 now = g_get_monotonic_time ();
 
     if (now >= deadline)
-      return FALSE;
+      break;
 
-    if (now - start >= REROUTE_STALL_USEC)
+    /*
+     * QEMU may retranslate the entry for the spinner's vCPU after invalidating
+     * its translation but before performing our store, and then keeps running
+     * the old code. Routing again makes it pick up the change.
+     */
+    if (now >= retry_at)
     {
-      if (!diagnose_reroute_stall (spinner, target, sightings, previous))
-        return FALSE;
-      return TRUE;
+      _gum_stalker_route_entry (stalker, thread_id, original, target);
+      retry_at = now + (REROUTE_RETRY_MSEC * 1000);
+      ci_route_retries++;
     }
 
-    g_thread_yield ();
-  }
-
-  latency = g_get_monotonic_time () - start;
-  if (latency > reroute_diag.max_latency)
-    reroute_diag.max_latency = latency;
-  if (latency < 100)
-    bucket = 0;
-  else if (latency < 1000)
-    bucket = 1;
-  else if (latency < 10000)
-    bucket = 2;
-  else if (latency < 100000)
-    bucket = 3;
-  else
-    bucket = 4;
-  reroute_diag.buckets[bucket]++;
-
-  return TRUE;
-}
-
-static gboolean
-await_reroute_sighting (volatile gint * sightings,
-                        gint previous,
-                        gint64 timeout)
-{
-  gint64 deadline = g_get_monotonic_time () + timeout;
-
-  while (g_atomic_int_get (sightings) == previous &&
-      g_get_monotonic_time () < deadline)
-  {
     g_thread_yield ();
   }
 
   return g_atomic_int_get (sightings) != previous;
-}
-
-static void
-print_reroute_spinner_stat (RerouteSpinner * spinner,
-                            const gchar * label)
-{
-#ifdef HAVE_LINUX
-  gchar * path, * contents, * p;
-
-  path = g_strdup_printf ("/proc/self/task/%u/stat",
-      (guint) spinner->thread_id);
-  if (g_file_get_contents (path, &contents, NULL, NULL))
-  {
-    p = strrchr (contents, ')');
-    if (p != NULL)
-    {
-      gchar ** fields = g_strsplit (p + 2, " ", 0);
-      if (g_strv_length (fields) > 12)
-      {
-        g_printerr ("#   spinner %s: state=%s utime=%s stime=%s\n", label,
-            fields[0], fields[11], fields[12]);
-      }
-      g_strfreev (fields);
-    }
-    g_free (contents);
-  }
-  g_free (path);
-#endif
-}
-
-static gboolean
-diagnose_reroute_stall (RerouteSpinner * spinner,
-                        RerouteFunc target,
-                        volatile gint * sightings,
-                        gint previous)
-{
-  gpointer patch_point;
-  guint32 entry_word, veneer_literal;
-  gint o, r, x;
-
-  reroute_diag.stalls++;
-
-  _gum_stalker_peek_entry (spinner->stalker, spinner->thread_id,
-      spinner->original, &patch_point, &entry_word, &veneer_literal);
-  g_printerr ("# STALL %u at round=%u routing to %s after %d us: "
-      "patch_point=%p entry_word=0x%08x veneer_literal=0x%08x\n",
-      reroute_diag.stalls, reroute_diag.round,
-      (target == spinner->original) ? "original" : "replacement",
-      REROUTE_STALL_USEC, patch_point, entry_word, veneer_literal);
-
-  o = g_atomic_int_get (&spinner->seen_original);
-  r = g_atomic_int_get (&spinner->seen_replacement);
-  x = g_atomic_int_get (&spinner->seen_other);
-  print_reroute_spinner_stat (spinner, "before");
-  g_usleep (200000);
-  print_reroute_spinner_stat (spinner, "200ms later");
-  g_printerr ("#   spinner calls in those 200ms: original +%d replacement +%d "
-      "other +%d\n",
-      g_atomic_int_get (&spinner->seen_original) - o,
-      g_atomic_int_get (&spinner->seen_replacement) - r,
-      g_atomic_int_get (&spinner->seen_other) - x);
-
-  if (g_atomic_int_get (sightings) != previous)
-  {
-    g_printerr ("#   resolved on its own, late\n");
-    reroute_diag.resolved_by[0]++;
-    return TRUE;
-  }
-
-  gum_clear_cache ((guint8 *) patch_point - 8, 16);
-  if (await_reroute_sighting (sightings, previous, G_USEC_PER_SEC))
-  {
-    g_printerr ("#   resolved by flushing the instruction cache\n");
-    reroute_diag.resolved_by[1]++;
-    return TRUE;
-  }
-  g_printerr ("#   not resolved by flushing the instruction cache\n");
-
-  _gum_stalker_route_entry (spinner->stalker, spinner->thread_id,
-      spinner->original, target);
-  if (await_reroute_sighting (sightings, previous, G_USEC_PER_SEC))
-  {
-    g_printerr ("#   resolved by storing the same entry word again\n");
-    reroute_diag.resolved_by[2]++;
-    return TRUE;
-  }
-
-  g_printerr ("#   NOT resolved by storing the same entry word again\n");
-  reroute_diag.resolved_by[3]++;
-  return FALSE;
 }
 
 static gpointer
@@ -9557,11 +9411,9 @@ test_first_routes_while_executing (TestArmStalkerFixture * fixture,
       break;
     }
 
-    previous = g_atomic_int_get (&spinner.seen_replacement);
-    _gum_stalker_route_entry (spinner.stalker, spinner.thread_id,
-        spinner.originals[i], spinner.replacements[i]);
-    if (!await_first_route_sighting (&spinner.seen_replacement, previous,
-          deadline))
+    if (!route_and_await_sighting (spinner.stalker, spinner.thread_id,
+          spinner.originals[i], spinner.replacements[i],
+          &spinner.seen_replacement, deadline))
     {
       break;
     }
@@ -9569,6 +9421,10 @@ test_first_routes_while_executing (TestArmStalkerFixture * fixture,
 
   g_atomic_int_set (&spinner.stop, TRUE);
   g_thread_join (thread);
+
+  g_printerr ("\n# CI first-route mode=%s routes=%u retries=%u\n",
+      (mode == CS_MODE_THUMB) ? "thumb" : "arm", i, ci_route_retries);
+  ci_route_retries = 0;
 
   g_assert_cmpuint (i, ==, FIRST_ROUTE_FUNCTIONS);
   g_assert_cmpint (spinner.seen_other, ==, 0);

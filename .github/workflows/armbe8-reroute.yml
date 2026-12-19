@@ -47,17 +47,25 @@ jobs:
             /sbin/entropy
             cat /etc/motd
             export PS1='\u@frida:\w\$ '
-            for i in 1 2 3 4 5 6; do
-              echo "=== arm run \$i"
-              /root/gum-tests -p /Core/Stalker/arm_entry_should_be_rerouted_while_executing
-              echo "=== arm run \$i exit status: \$?"
+            failures=0
+            echo "=== full suite"
+            /root/gum-tests
+            status=\$?
+            echo "=== full suite exit status: \$status"
+            [ \$status -eq 0 ] || failures=\$((failures + 1))
+            for t in arm_entry_should_be_rerouted_while_executing thumb_entry_should_be_rerouted_while_executing arm_first_route_should_be_seen_while_executing thumb_first_route_should_be_seen_while_executing; do
+              for i in 1 2 3 4 5; do
+                echo "=== \$t run \$i"
+                /root/gum-tests -p /Core/Stalker/\$t
+                status=\$?
+                echo "=== \$t run \$i exit status: \$status"
+                [ \$status -eq 0 ] || failures=\$((failures + 1))
+              done
             done
-            for i in 1 2 3; do
-              echo "=== thumb run \$i"
-              /root/gum-tests -p /Core/Stalker/thumb_entry_should_be_rerouted_while_executing
-              echo "=== thumb run \$i exit status: \$?"
-            done
-            echo EXIT_OK
+            echo "=== failures: \$failures"
+            if [ \$failures -eq 0 ]; then
+              echo EXIT_OK
+            fi
             poweroff -f
             EOF
 
