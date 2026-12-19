@@ -115,52 +115,13 @@ jobs:
       - name: Symbolize crash
         if: always()
         run: |
-          echo "XTOOLS_HOST=$XTOOLS_HOST"
-          python3 - <<'PY'
-          import binascii, os, re, subprocess
-
-          host = os.environ.get('XTOOLS_HOST', '')
-          log = open('qemu.log', 'rb').read().decode('utf-8', 'replace')
-          lines = [l.strip() for l in log.splitlines() if l.startswith('CISEGV')]
-          print('\n'.join(lines) if lines else 'no crash recorded', flush=True)
-          files = {
-              '/root/gum-tests': 'build/tests/gum-tests',
-              '/root/libfrida-gumpp-1.0.so': 'build/bindings/gumpp/libfrida-gumpp-1.0.so',
-          }
-
-          def run(cmd):
-              print('$ ' + ' '.join(cmd), flush=True)
-              try:
-                  subprocess.run(cmd, check=False)
-              except Exception as e:
-                  print('failed:', e, flush=True)
-
-          regs = {}
-          for l in lines:
-              for k, v in re.findall(r'(\w+)=(?:0x)?([0-9a-f]+)', l):
-                  regs.setdefault(k, int(v, 16))
-          for l in lines:
-              m = re.match(r'CISEGV-MAP (\w+) ([0-9a-f]+)-([0-9a-f]+) (\S+) ([0-9a-f]+) \S+ \S+\s*(.*)', l)
-              if m is None:
-                  continue
-              label, start, end, perms, off, path = m.groups()
-              addr = regs.get(label)
-              if addr is None:
-                  continue
-              if label in ('pc', 'lr'):
-                  addr &= ~1
-              rel = addr - int(start, 16) + int(off, 16)
-              print('%s %08x = %s + 0x%x (%s)' % (label, addr, path or '[anon]', rel, perms), flush=True)
-              f = files.get(path)
-              if f is not None and label in ('pc', 'lr'):
-                  run([host + '-addr2line', '-f', '-C', '-i', '-e', f, hex(rel)])
-                  run([host + '-objdump', '-d', '-C', '--start-address=' + hex(max(rel - 0x60, 0)),
-                       '--stop-address=' + hex(rel + 0x20), f])
-          for l in lines:
-              m = re.match(r'CISEGV-BYTES ([0-9a-f]+) ([0-9a-f]+)', l)
-              if m is not None:
-                  with open('/tmp/segv.bin', 'wb') as out:
-                      out.write(binascii.unhexlify(m.group(2)))
-                  run([host + '-objdump', '-D', '-b', 'binary', '-marm', '-EL', '-Mforce-thumb',
-                       '--adjust-vma=0x' + m.group(1), '/tmp/segv.bin'])
-          PY
+          H=$XTOOLS_HOST
+          F=build/bindings/gumpp/libfrida-gumpp-1.0.so
+          $H-readelf -lW $F | head -n 24 || true
+          echo "--- addr2line"
+          $H-addr2line -f -C -i -e $F 0xfe856 0xfe88e || true
+          echo "--- nearest symbols"
+          $H-nm -C --defined-only $F | sort | awk '$1 <= "000fe856"' | tail -n 3 || true
+          $H-nm -C -D --defined-only $F | sort | awk '$1 <= "000fe856"' | tail -n 2 || true
+          echo "--- disassembly"
+          $H-objdump -d -C --start-address=0xfe7a0 --stop-address=0xfe8a0 $F || true
