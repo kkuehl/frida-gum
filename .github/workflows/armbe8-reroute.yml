@@ -47,24 +47,29 @@ jobs:
             /sbin/entropy
             cat /etc/motd
             export PS1='\u@frida:\w\$ '
-            failures=0
+            echo "=== tools: \$(ls /bin /sbin /usr/bin 2>/dev/null | tr '\n' ' ')"
             echo "=== full suite"
-            /root/gum-tests
-            status=\$?
-            echo "=== full suite exit status: \$status"
-            [ \$status -eq 0 ] || failures=\$((failures + 1))
-            for t in arm_entry_should_be_rerouted_while_executing thumb_entry_should_be_rerouted_while_executing arm_first_route_should_be_seen_while_executing thumb_first_route_should_be_seen_while_executing; do
-              for i in 1 2 3 4 5; do
-                echo "=== \$t run \$i"
-                /root/gum-tests -p /Core/Stalker/\$t
-                status=\$?
-                echo "=== \$t run \$i exit status: \$status"
-                [ \$status -eq 0 ] || failures=\$((failures + 1))
-              done
-            done
-            echo "=== failures: \$failures"
-            if [ \$failures -eq 0 ]; then
+            started=\$(date +%s)
+            { /root/gum-tests 2>&1; echo \$? > /tmp/status; } | tee /tmp/full.txt
+            status=\$(cat /tmp/status)
+            echo "=== full suite exit status: \$status after \$((\$(date +%s) - started)) seconds"
+            if [ \$status -eq 0 ]; then
               echo EXIT_OK
+            else
+              skips=""
+              failed=\$(grep '^not ok ' /tmp/full.txt | head -n 1 | sed -E 's/^not ok ([0-9]+ )?([^ ]+).*/\2/')
+              n=0
+              while [ -n "\$failed" ] && [ \$n -lt 8 ]; do
+                skips="\$skips -s \$failed"
+                n=\$((n + 1))
+                echo "=== remainder pass \$n, skipping:\$skips"
+                started=\$(date +%s)
+                /root/gum-tests -p /GumJS \$skips > /tmp/rest.txt 2>&1
+                status=\$?
+                grep -E '^(not ok|Bail out|Frida:ERROR|# slow test)' /tmp/rest.txt
+                echo "=== remainder pass \$n exit status: \$status after \$((\$(date +%s) - started)) seconds, ok: \$(grep -c '^ok ' /tmp/rest.txt)"
+                failed=\$(grep '^not ok ' /tmp/rest.txt | head -n 1 | sed -E 's/^not ok ([0-9]+ )?([^ ]+).*/\2/')
+              done
             fi
             poweroff -f
             EOF
