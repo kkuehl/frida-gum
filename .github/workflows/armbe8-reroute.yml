@@ -47,29 +47,31 @@ jobs:
             /sbin/entropy
             cat /etc/motd
             export PS1='\u@frida:\w\$ '
-            echo "=== tools: \$(ls /bin /sbin /usr/bin 2>/dev/null | tr '\n' ' ')"
+            echo 1 > /proc/sys/debug/exception-trace
             echo "=== full suite"
             started=\$(date +%s)
             { /root/gum-tests 2>&1; echo \$? > /tmp/status; } | tee /tmp/full.txt
             status=\$(cat /tmp/status)
             echo "=== full suite exit status: \$status after \$((\$(date +%s) - started)) seconds"
+            if [ \$status -ne 0 ]; then
+              dmesg | tail -n 40
+            fi
+            crashes=0
+            i=0
+            while [ \$i -lt 40 ]; do
+              i=\$((i + 1))
+              /root/gum-tests -p /Gum++ > /tmp/gumpp.txt 2>&1
+              s=\$?
+              if [ \$s -ne 0 ]; then
+                crashes=\$((crashes + 1))
+                echo "=== Gum++ run \$i exit status: \$s"
+                tail -n 5 /tmp/gumpp.txt
+                dmesg | tail -n 25
+              fi
+            done
+            echo "=== Gum++ alone: \$crashes failures of 40"
             if [ \$status -eq 0 ]; then
               echo EXIT_OK
-            else
-              skips=""
-              failed=\$(grep '^not ok ' /tmp/full.txt | head -n 1 | sed -E 's/^not ok ([0-9]+ )?([^ ]+).*/\2/')
-              n=0
-              while [ -n "\$failed" ] && [ \$n -lt 8 ]; do
-                skips="\$skips -s \$failed"
-                n=\$((n + 1))
-                echo "=== remainder pass \$n, skipping:\$skips"
-                started=\$(date +%s)
-                /root/gum-tests -p /GumJS \$skips > /tmp/rest.txt 2>&1
-                status=\$?
-                grep -E '^(not ok|Bail out|Frida:ERROR|# slow test)' /tmp/rest.txt
-                echo "=== remainder pass \$n exit status: \$status after \$((\$(date +%s) - started)) seconds, ok: \$(grep -c '^ok ' /tmp/rest.txt)"
-                failed=\$(grep '^not ok ' /tmp/rest.txt | head -n 1 | sed -E 's/^not ok ([0-9]+ )?([^ ]+).*/\2/')
-              done
             fi
             poweroff -f
             EOF

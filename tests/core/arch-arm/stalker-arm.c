@@ -864,6 +864,9 @@ static void test_entry_rerouting_while_executing (
     guint replacement_offset, cs_mode mode);
 static gboolean reroute_and_await_sighting (RerouteSpinner * spinner,
     RerouteFunc target, volatile gint * sightings, gint64 deadline);
+static gboolean route_and_await_sighting (GumStalker * stalker,
+    GumThreadId thread_id, RerouteFunc original, RerouteFunc target,
+    volatile gint * sightings, gint64 deadline);
 static gpointer run_reroute_spinner (gpointer data);
 static void test_first_routes_while_executing (
     TestArmStalkerFixture * fixture, const guint32 * code, guint code_size,
@@ -9261,11 +9264,22 @@ reroute_and_await_sighting (RerouteSpinner * spinner,
                             volatile gint * sightings,
                             gint64 deadline)
 {
+  return route_and_await_sighting (spinner->stalker, spinner->thread_id,
+      spinner->original, target, sightings, deadline);
+}
+
+static gboolean
+route_and_await_sighting (GumStalker * stalker,
+                          GumThreadId thread_id,
+                          RerouteFunc original,
+                          RerouteFunc target,
+                          volatile gint * sightings,
+                          gint64 deadline)
+{
   gint previous = g_atomic_int_get (sightings);
   gint64 retry_at;
 
-  _gum_stalker_route_entry (spinner->stalker, spinner->thread_id,
-      spinner->original, target);
+  _gum_stalker_route_entry (stalker, thread_id, original, target);
   retry_at = g_get_monotonic_time () + (REROUTE_RETRY_MSEC * 1000);
 
   while (g_atomic_int_get (sightings) == previous)
@@ -9282,8 +9296,7 @@ reroute_and_await_sighting (RerouteSpinner * spinner,
      */
     if (now >= retry_at)
     {
-      _gum_stalker_route_entry (spinner->stalker, spinner->thread_id,
-          spinner->original, target);
+      _gum_stalker_route_entry (stalker, thread_id, original, target);
       retry_at = now + (REROUTE_RETRY_MSEC * 1000);
       ci_route_retries++;
     }
@@ -9398,11 +9411,9 @@ test_first_routes_while_executing (TestArmStalkerFixture * fixture,
       break;
     }
 
-    previous = g_atomic_int_get (&spinner.seen_replacement);
-    _gum_stalker_route_entry (spinner.stalker, spinner.thread_id,
-        spinner.originals[i], spinner.replacements[i]);
-    if (!await_first_route_sighting (&spinner.seen_replacement, previous,
-          deadline))
+    if (!route_and_await_sighting (spinner.stalker, spinner.thread_id,
+          spinner.originals[i], spinner.replacements[i],
+          &spinner.seen_replacement, deadline))
     {
       break;
     }
@@ -9410,6 +9421,10 @@ test_first_routes_while_executing (TestArmStalkerFixture * fixture,
 
   g_atomic_int_set (&spinner.stop, TRUE);
   g_thread_join (thread);
+
+  g_printerr ("\n# CI first-route mode=%s routes=%u retries=%u\n",
+      (mode == CS_MODE_THUMB) ? "thumb" : "arm", i, ci_route_retries);
+  ci_route_retries = 0;
 
   g_assert_cmpuint (i, ==, FIRST_ROUTE_FUNCTIONS);
   g_assert_cmpint (spinner.seen_other, ==, 0);
